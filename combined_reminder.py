@@ -42,25 +42,29 @@ ZZ_BUY_THRESHOLD = -7.0             # 买入阈值：偏离度首次 ≤ -7%
 ZZ_SELL_THRESHOLD = 0.0             # 卖出阈值：偏离度首次 ≥ 0%
 ZZ_PRICE_UNIT = "点"
 ZZ_ETF_PRICE_UNIT = "元"
-# 腾讯行情（云端实测：000922 实时唯一可用源，日线用腾讯 stock_zh_index_daily_tx）
-TX_QUOTE_BASE = "http://qt.gtimg.cn/q="
+# 腾讯行情请求头（000922 / 512480 / 515450 前复权日线均用腾讯接口，经 akshare index_zh_daily_tx 封装）
 TX_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
               "Referer": "https://gu.qq.com/"}
+
+# --- 512480 / 515450 MACD 轮动策略（只看 512480 日线标准 MACD 收盘信号）---
+MACD_ETF_512_CODE = "sh512480"
+MACD_ETF_512_NAME = "512480 半导体ETF"
+MACD_ETF_515_CODE = "sh515450"
+MACD_ETF_515_NAME = "515450 红利低波50ETF"
+MACD_FAST = 12
+MACD_SLOW = 26
+MACD_SIGNAL = 9
 
 # --- 持仓状态存放：GitHub Repository Variable（仓库公开，状态不入库）---
 GH_REPO = os.environ.get("GITHUB_REPOSITORY", "zhenggongze/auto-invest-reminder")
 GH_VAR_NAME = "ZZ_POSITION"
 GH_PAT = os.environ.get("GH_PAT", "")   # 由 workflow 通过 Secrets 注入
 
-# 空状态模板
+# 空状态模板（收盘后确认版：不再有"待确认/复核"字段）
 EMPTY_POSITION = {
     "状态": "空仓",          # 空仓 / 持仓
-    "待确认": False,         # 是否有待次日复核的信号
-    "信号类型": None,        # 买入 / 卖出
-    "信号日": None,          # 信号触发日 YYYY-MM-DD
-    "信号日盘中偏离度": None,
-    "买入日": None,          # 已确认的买入日
-    "买入价": None,          # 已确认的买入价（指数点位）
+    "买入日": None,          # 信号日（收盘确认日）
+    "买入价": None,          # 买入价（指数点位，按信号日收盘）
     "买入偏离度": None,
     "更新于": None,
 }
@@ -82,11 +86,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 BEIJING_TZ = timezone(timedelta(hours=8))
 
-# 推送时间窗（北京时间）：仅 14:00 之后允许推送。
-# 背景：cron-job.org 曾存在两个调度任务（上午 ~10:30 旧任务 + 14:40 新任务）。
-#       旧任务若未彻底删除，会在上午抢先推送。此处用时间窗兜底，
-#       确保只有下午 14:40 的正确调度才会真正发出通知，拦截上午的旧任务。
-PUSH_WINDOW_START_HOUR = 14
+# 推送时间窗（北京时间）：仅 15:00 之后允许推送。
+# 背景：A股 15:00 收盘，推送改为收盘后 15:10 触发，用当日收盘日线判定信号。
+#       cron-job.org 曾存在上午/14:40 的旧任务，此处用时间窗兜底，
+#       确保只有收盘后的正确调度才会真正发出通知。
+PUSH_WINDOW_START_HOUR = 15
 
 
 # ============================================================
@@ -149,35 +153,13 @@ def fetch_zz_daily(code):
     return df.sort_values("date").reset_index(drop=True)
 
 
-def fetch_tx_quote(code, logger=None):
-    """腾讯实时行情（000922 指数 / 515080 ETF 同一个接口）。
-
-    云端实测结论（2026-09-16 GitHub Actions）：
-      ✅ qt.gtimg.cn          可用（0.78s）
-      ❌ stock_zh_index_spot_em 东财断连
-      ❌ stock_zh_index_spot_sina 不含 000922
-      ❌ hq.sinajs.cn         返回全 0
-      ⚠️ fund_etf_spot_em     可用但耗时 36s，弃用
-    返回字段取自 `~` 分隔的固定位置。
-    """
-    resp = requests.get(TX_QUOTE_BASE + code, timeout=REQUEST_TIMEOUT, headers=TX_HEADERS)
-    resp.encoding = "gbk"
-    txt = resp.text.strip()
-    if "=" not in txt:
-        raise ValueError(f"腾讯行情格式异常: {txt[:80]}")
-    fields = txt.split("=", 1)[1].strip().strip('";').split("~")
-    if len(fields) < 35:
-        raise ValueError(f"腾讯行情字段不足({len(fields)})，代码可能无效: {code}")
-    quote = {
-        "name": fields[1],
-        "price": float(fields[3]),
-        "prev_close": float(fields[4]) if fields[4] else 0.0,
-        "ts": fields[30],              # 形如 20260916161448
-        "day": fields[30][:8],         # YYYYMMDD
-    }
-    if logger:
-        logger.debug(f"腾讯行情 {code}: {quote}")
-    return quote
+def fetch_tx_kline_qfq(symbol):
+    """腾讯前复权日线（512480 / 515450 用，akshare 封装，与 000922 同一数据源）。"""
+    import akshare as ak
+    fn = getattr(ak, "index_zh_daily_tx", None) or ak.stock_zh_index_daily_tx
+    df = fn(symbol=symbol)
+    df["date"] = pd.to_datetime(df["date"])
+    return df.sort_values("date").reset_index(drop=True)
 
 
 def fetch_nasdaq_data(code):
@@ -237,60 +219,39 @@ def calc_metrics(df, ma_days, price_unit, is_index, logger):
     return result
 
 
-def calc_zz_metrics(df_daily, quote, logger):
-    """中证红利偏离度：用「历史收盘序列（剔除当日）+ 当日实时价」计算。
+def calc_zz_metrics(df_daily, logger):
+    """中证红利偏离度（收盘后口径）：用当日收盘日线计算。
 
-    日线源盘中一般不含当日 K 线、收盘后才含。这里统一把「日期 == 当日」那根丢掉
-    再追加实时价，两种情况都收敛到同一口径：
-        MA250 = 最近 249 个交易日收盘价 + 当日实时价 的算术平均
+    MA250 = 最近 250 个交易日收盘价（含当日收盘）的算术平均。
+    收盘后日线已包含当日 K 线，信号收盘即确认，不再用盘中实时价估算。
     """
     if df_daily is None or df_daily.empty:
         raise ValueError("中证红利日线数据为空")
 
-    today = pd.to_datetime(quote["day"], format="%Y%m%d")
-    hist = df_daily[df_daily["date"] < today]
-    closes = hist["close"].astype(float).tolist()
-    need = ZZ_MA_DAYS - 1
-    if len(closes) < need:
-        raise ValueError(f"历史数据不足：仅 {len(closes)} 根，需要 {need} 根")
+    closes = df_daily["close"].astype(float).tolist()
+    if len(closes) < ZZ_MA_DAYS:
+        raise ValueError(f"历史数据不足：仅 {len(closes)} 根，需要 {ZZ_MA_DAYS} 根")
 
-    window = closes[-need:] + [quote["price"]]
+    window = closes[-ZZ_MA_DAYS:]
     ma_value = float(np.mean(window))
-    deviation = (quote["price"] - ma_value) / ma_value * 100
+    current_price = float(closes[-1])
+    deviation = (current_price - ma_value) / ma_value * 100
+    last_date = str(pd.Timestamp(df_daily["date"].iloc[-1]).date())
 
     result = {
-        "analysis_date": str(today.date()),
-        "current_price": round(quote["price"], 2),
+        "analysis_date": last_date,
+        "current_price": round(current_price, 2),
         "ma_days": ZZ_MA_DAYS,
         "ma_value": round(ma_value, 2),
         "deviation": round(deviation, 2),
         "price_unit": ZZ_PRICE_UNIT,
-        "quote_ts": quote["ts"],
-        "daily_last_date": str(df_daily["date"].iloc[-1].date()),
-        "daily_last_close": round(float(df_daily["close"].iloc[-1]), 2),
+        "daily_last_date": last_date,
     }
     logger.info(
-        f"中证红利指标: 实时价={quote['price']:.2f} 偏离度={deviation:+.2f}% "
-        f"| MA250={ma_value:.2f} | 腾讯时间={quote['ts']} | 日线最后一根={result['daily_last_date']}"
+        f"中证红利指标: 收盘价={current_price:.2f} 偏离度={deviation:+.2f}% "
+        f"| MA250={ma_value:.2f} | 日线最后一根={last_date}"
     )
     return result
-
-
-def zz_close_deviation_on_date(df_daily, target_date):
-    """算某个历史交易日的「真实收盘偏离度」（用于次日复核信号真伪）。
-
-    返回 (收盘价, 偏离度)，数据缺失时返回 (None, None)。
-    """
-    d = pd.to_datetime(target_date)
-    idx = df_daily.index[df_daily["date"] == d]
-    if len(idx) == 0:
-        return None, None
-    i = int(idx[0])
-    if i + 1 < ZZ_MA_DAYS:
-        return None, None
-    close = float(df_daily["close"].values[i])
-    ma = float(np.mean(df_daily["close"].astype(float).values[i + 1 - ZZ_MA_DAYS:i + 1]))
-    return close, (close - ma) / ma * 100
 
 
 # ============================================================
@@ -317,9 +278,8 @@ def read_position(logger):
             return fallback
         resp.raise_for_status()
         pos = json.loads(resp.json()["value"])
-        merged = dict(EMPTY_POSITION)
-        merged.update(pos)
-        logger.info(f"持仓状态: {merged['状态']} | 待确认={merged['待确认']} | 买入日={merged['买入日']}")
+        merged = {k: pos.get(k, v) for k, v in EMPTY_POSITION.items()}
+        logger.info(f"持仓状态: {merged['状态']} | 买入日={merged['买入日']} | 买入价={merged['买入价']}")
         return merged
     except Exception as e:
         logger.error(f"读取持仓状态失败（按空仓处理）: {e}")
@@ -363,52 +323,6 @@ def judge_zz_signal(deviation, pos):
     if deviation <= ZZ_BUY_THRESHOLD:
         return "买入"
     return None
-
-
-def review_pending_signal(pos, df_daily, logger):
-    """复核上一次的信号：用「信号日的真实收盘偏离度」判定信号真伪。
-
-    返回 (复核结果文本, pos 是否被改动)
-    """
-    if not pos.get("待确认") or not pos.get("信号日"):
-        return None, False
-
-    real_close, real_dev = zz_close_deviation_on_date(df_daily, pos["信号日"])
-    if real_dev is None:
-        logger.info(f"日线尚无 {pos['信号日']} 的数据（同日重复运行或数据未更新），保留待确认状态")
-        return None, False
-
-    kind, sig_day = pos["信号类型"], pos["信号日"]
-    if kind == "买入":
-        if real_dev <= ZZ_BUY_THRESHOLD:
-            pos["状态"] = "持仓"
-            pos["买入日"] = sig_day
-            pos["买入价"] = round(real_close, 2)
-            pos["买入偏离度"] = round(real_dev, 2)
-            text = (f"✅ 昨日({sig_day})买入信号复核通过：当日实际收盘偏离度 "
-                    f"{real_dev:+.2f}%（≤ {ZZ_BUY_THRESHOLD:.0f}%），已登记为持仓，"
-                    f"买入价按收盘 {real_close:.2f} 点")
-        else:
-            pos["状态"] = "空仓"
-            text = (f"⚠️ 昨日({sig_day})买入信号作废：盘中触发但收盘偏离度 "
-                    f"{real_dev:+.2f}%（未达 {ZZ_BUY_THRESHOLD:.0f}%），视为闪断，未建仓")
-    else:
-        if real_dev >= ZZ_SELL_THRESHOLD:
-            pos["状态"] = "空仓"
-            text = (f"✅ 昨日({sig_day})卖出信号复核通过：当日实际收盘偏离度 "
-                    f"{real_dev:+.2f}%（≥ {ZZ_SELL_THRESHOLD:.0f}%），已清仓，等下一次 ≤"
-                    f"{ZZ_BUY_THRESHOLD:.0f}%")
-            pos["买入日"] = pos["买入价"] = pos["买入偏离度"] = None
-        else:
-            pos["状态"] = "持仓"
-            text = (f"⚠️ 昨日({sig_day})卖出信号作废：盘中触发但收盘偏离度 "
-                    f"{real_dev:+.2f}%（未达 {ZZ_SELL_THRESHOLD:.0f}%），继续持有")
-
-    pos["待确认"] = False
-    pos["信号类型"] = None
-    pos["信号日"] = None
-    pos["信号日盘中偏离度"] = None
-    return text, True
 
 
 # ============================================================
@@ -544,10 +458,130 @@ def _calc_rating(pe_pct):
 
 
 # ============================================================
+# 512480 / 515450 MACD 轮动策略（收盘后确认版）
+# ============================================================
+
+def calc_macd_hist(close):
+    """标准 MACD(12,26,9)：柱 = 2 × (DIF − DEA)，DIF=EMA12−EMA26，DEA=DIF 的 9 日 EMA。"""
+    ema_fast = close.ewm(span=MACD_FAST, adjust=False).mean()
+    ema_slow = close.ewm(span=MACD_SLOW, adjust=False).mean()
+    dif = ema_fast - ema_slow
+    dea = dif.ewm(span=MACD_SIGNAL, adjust=False).mean()
+    return 2 * (dif - dea)
+
+
+def eval_macd_strategy(df512, df515, today, logger):
+    """按 512480 前复权日线 MACD 柱翻号判断信号，并推导当前应持标的与盈亏。
+
+    规则：柱由 ≤0 翻正 = 金叉（次日开盘满仓 512480）；由 ≥0 翻负 = 死叉（次日开盘换 515450）。
+    当前持仓取「今天之前最近一次已执行信号」：金叉→512480，死叉→515450。
+    """
+    df512 = df512.copy()
+    df512["hist"] = calc_macd_hist(df512["close"].astype(float))
+    prev = df512["hist"].shift(1)
+    df512["golden"] = (prev <= 0) & (df512["hist"] > 0)
+    df512["death"] = (prev >= 0) & (df512["hist"] < 0)
+
+    last = df512.iloc[-1]
+    last_date = pd.Timestamp(last["date"]).date()
+    if last_date != today:
+        logger.warning(f"512480 日线最后一根 {last_date} != 今天 {today}，判定休市，不判定信号")
+        return {"holiday": True, "analysis_date": today.strftime("%Y-%m-%d"),
+                "daily_last_date": str(last_date)}
+
+    m = df512[["date", "open", "close", "hist", "golden", "death"]].merge(
+        df515[["date", "open", "close"]], on="date", suffixes=("_512", "_515")).reset_index(drop=True)
+    n = len(m)
+    idx_last = n - 1
+    is_golden = bool(m.loc[idx_last, "golden"])
+    is_death = bool(m.loc[idx_last, "death"])
+    signal = "金叉" if is_golden else ("死叉" if is_death else None)
+
+    cross_idx = m.index[m["golden"] | m["death"]].tolist()
+    if is_golden or is_death:
+        prior = [i for i in cross_idx if i < idx_last]
+        ref_idx = prior[-1] if prior else None
+    else:
+        ref_idx = cross_idx[-1] if cross_idx else None
+
+    hist_prev = round(float(m.loc[idx_last - 1, "hist"]), 4) if n > 1 else 0.0
+    result = {
+        "holiday": False,
+        "analysis_date": str(last_date),
+        "close_512": round(float(last["close"]), 3),
+        "hist_prev": hist_prev,
+        "hist_today": round(float(last["hist"]), 4),
+        "signal": signal,
+        "holding": None,
+    }
+    if ref_idx is not None and ref_idx + 1 <= idx_last:
+        held_512 = bool(m.loc[ref_idx, "golden"])
+        exec_idx = ref_idx + 1
+        buy_price = float(m.loc[exec_idx, "open_512" if held_512 else "open_515"])
+        last_close = float(m.loc[idx_last, "close_512" if held_512 else "close_515"])
+        result.update({
+            "holding": "512480" if held_512 else "515450",
+            "holding_name": MACD_ETF_512_NAME if held_512 else MACD_ETF_515_NAME,
+            "buy_date": pd.Timestamp(m.loc[exec_idx, "date"]).strftime("%m-%d"),
+            "hold_days": int(idx_last - exec_idx + 1),
+            "return_pct": round((last_close / buy_price - 1) * 100, 1),
+        })
+    return result
+
+
+def run_macd_strategy(beijing_now, logger, errors):
+    """取 512480 / 515450 前复权日线 → 计算 MACD 信号。返回 (成功标志, 结果dict)。"""
+    df512, err = fetch_with_retry(fetch_tx_kline_qfq, MACD_ETF_512_CODE, MACD_ETF_512_NAME, logger)
+    if df512 is None:
+        errors.append(f"{MACD_ETF_512_NAME}: {err}")
+        return False, None
+    df515, err = fetch_with_retry(fetch_tx_kline_qfq, MACD_ETF_515_CODE, MACD_ETF_515_NAME, logger)
+    if df515 is None:
+        errors.append(f"{MACD_ETF_515_NAME}: {err}")
+        return False, None
+    try:
+        return True, eval_macd_strategy(df512, df515, beijing_now.date(), logger)
+    except Exception as e:
+        logger.error(f"MACD 轮动策略计算失败: {e}", exc_info=True)
+        errors.append(f"MACD轮动: {e}")
+        return False, None
+
+
+# ============================================================
+# 通用小工具
+# ============================================================
+
+WEEKDAY_CN = "一二三四五六日"
+
+
+def next_trading_day(beijing_now):
+    """下一交易日（按工作日近似，跳过周末）。返回 {'label': '12-28 周一', 'md': '12-28'}。"""
+    d = beijing_now.date() + timedelta(days=1)
+    while d.weekday() >= 5:
+        d += timedelta(days=1)
+    return {"label": f"{d.strftime('%m-%d')} 周{WEEKDAY_CN[d.weekday()]}", "md": d.strftime("%m-%d")}
+
+
+def calc_dca_amount(deviation):
+    """纳指定投金额（元/天），与推送底部定投表一致。"""
+    if deviation < -10:
+        return 4000
+    if deviation < -5:
+        return 3000
+    if deviation < 0:
+        return 1500
+    if deviation < 5:
+        return 300
+    if deviation < 15:
+        return 150
+    return 100
+
+
+# ============================================================
 # PushDeer 消息构造
 # ============================================================
 
-def build_message(zz_result, nasdaq_result, pos, signal, review_text, logger):
+def build_message(zz_result, nasdaq_result, macd_result, pos, signal, next_day, logger):
     zz_date = _safe_get(zz_result, "analysis_date", "") if zz_result else ""
     nasdaq_date = _safe_get(nasdaq_result, "analysis_date", "") if nasdaq_result else ""
     title_date = zz_date or nasdaq_date or datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
@@ -556,9 +590,11 @@ def build_message(zz_result, nasdaq_result, pos, signal, review_text, logger):
     lines.append(f"定投偏离度 - {title_date}")
     lines.append("")
 
-    lines.append(_build_zz_section(zz_result, pos, signal, review_text))
+    lines.append(_build_zz_section(zz_result, pos, signal, next_day))
     lines.append("---")
-    lines.append(_build_nasdaq_section(nasdaq_result))
+    lines.append(_build_nasdaq_section(nasdaq_result, next_day))
+    lines.append("---")
+    lines.append(_build_macd_section(macd_result, next_day))
 
     return "\n".join(lines)
 
@@ -569,24 +605,20 @@ def _safe_get(d, key, default="N/A"):
     return d.get(key, default)
 
 
-def _build_zz_section(result, pos, signal, review_text):
+def _build_zz_section(result, pos, signal, next_day):
     lines = []
     lines.append(f"### {ZZ_INDEX_NAME}")
     lines.append("")
-    lines.append(f"> 策略：偏离度首次 ≤{ZZ_BUY_THRESHOLD:.0f}% 满仓买入 {ZZ_ETF_NAME}，"
-                 f"持有到偏离度首次 ≥{ZZ_SELL_THRESHOLD:.0f}% 全部卖出（不看持有时长）")
+    lines.append("> 策略：收盘偏离度首次 ≤-7% → 次日开盘满仓买入 515080中证红利ETF；"
+                 "收盘偏离度首次 ≥0% → 次日开盘全部卖出（不看持有时长）")
     lines.append("")
-
-    if review_text:
-        lines.append(review_text)
-        lines.append("")
 
     if result is None:
         lines.append("- 状态：数据获取失败")
         return "\n".join(lines)
 
     if result.get("holiday"):
-        lines.append(f"- 今日休市（腾讯行情无更新，最后一根为 {result.get('daily_last_date')}）")
+        lines.append(f"- 今日休市（日线最后一根为 {result.get('daily_last_date')}）")
         lines.append("")
         lines.append("**状态：休市，不判定信号**")
         return "\n".join(lines)
@@ -594,8 +626,9 @@ def _build_zz_section(result, pos, signal, review_text):
     price = result["current_price"]
     dev = result["deviation"]
     holding = pos["状态"] == "持仓"
+    md = str(result["analysis_date"])[5:]
 
-    lines.append(f"- 指数现价：{price}{ZZ_PRICE_UNIT}")
+    lines.append(f"- 指数收盘：{price}{ZZ_PRICE_UNIT}（{md}）")
     lines.append(f"- 250日均线：{result['ma_value']}{ZZ_PRICE_UNIT}")
     lines.append(f"- **偏离度：{dev:+.2f}%**")
 
@@ -603,27 +636,29 @@ def _build_zz_section(result, pos, signal, review_text):
         cost = pos["买入价"]
         lines.append(f"- 持仓：{pos['买入日']} 买入 @{cost}{ZZ_PRICE_UNIT}，"
                      f"当前浮动 **{(price / cost - 1) * 100:+.2f}%**（按指数点位估算）")
+    else:
+        lines.append("- 持仓：空仓")
 
     lines.append("")
 
     if signal == "买入":
-        lines.append("## 🔔 买入信号")
-        lines.append(f"偏离度 {dev:+.2f}% 首次 ≤ {ZZ_BUY_THRESHOLD:.0f}%")
-        lines.append(f"**今日尾盘（14:40~15:00）满仓买入 {ZZ_ETF_NAME}**")
+        lines.append("## 🔔 买入信号（收盘确认）")
         lines.append("")
-        lines.append("> 明日会用真实收盘价复核；若尾盘拉回则该信号作废")
+        lines.append(f"偏离度 {dev:+.2f}% 首次 ≤ {ZZ_BUY_THRESHOLD:.0f}%（收盘已确认）")
+        lines.append("")
+        lines.append(f"**明日（{next_day['label']}）开盘：满仓买入 {ZZ_ETF_NAME}**")
     elif signal == "卖出":
-        lines.append("## 🔔 卖出信号")
-        lines.append(f"偏离度 {dev:+.2f}% 首次 ≥ {ZZ_SELL_THRESHOLD:.0f}%")
-        lines.append(f"**今日尾盘（14:40~15:00）全部卖出 {ZZ_ETF_NAME}**")
+        lines.append("## 🔔 卖出信号（收盘确认）")
         lines.append("")
-        lines.append("> 明日会用真实收盘价复核；若尾盘回落则该信号作废")
+        lines.append(f"偏离度 {dev:+.2f}% 首次 ≥ {ZZ_SELL_THRESHOLD:.0f}%（收盘已确认）")
+        lines.append("")
+        lines.append(f"**明日（{next_day['label']}）开盘：全部卖出 {ZZ_ETF_NAME}**")
     elif holding:
-        lines.append(f"**状态：持仓中，等卖出信号**（离卖点还差 "
+        lines.append(f"**明日（{next_day['label']}）：无操作，持仓等卖点**（离卖点还差 "
                      f"{ZZ_SELL_THRESHOLD - dev:.2f} 个百分点）")
     else:
-        lines.append(f"**状态：空仓等信号**（离买点还需再跌 "
-                     f"{abs(ZZ_BUY_THRESHOLD - dev):.2f} 个百分点）")
+        lines.append(f"**明日（{next_day['label']}）：无操作，空仓等信号**（离买点还需再跌 "
+                     f"{dev - ZZ_BUY_THRESHOLD:.2f} 个百分点）")
 
     lines.append("")
     lines.append("> 近10年回测（000922，买-7%/卖0%）：10笔 / 胜率90% / 每笔平均+8.02% / "
@@ -631,7 +666,7 @@ def _build_zz_section(result, pos, signal, review_text):
     return "\n".join(lines)
 
 
-def _build_nasdaq_section(result):
+def _build_nasdaq_section(result, next_day):
     lines = []
     lines.append("### 纳斯达克100指数")
 
@@ -646,10 +681,12 @@ def _build_nasdaq_section(result):
     dev = result.get("deviation", 0)
     high_1y = result.get("high_1y", "N/A")
     drawdown = result.get("drawdown", "N/A")
-    status, advice = result.get("status", ""), result.get("advice", "")
+    status = result.get("status", "")
+    date_str = str(result.get("analysis_date", ""))[:10]
+    us_md = date_str[5:10] if len(date_str) >= 10 else date_str
 
     lines.append("")
-    lines.append(f"- 当前价格：{price}点")
+    lines.append(f"- 当前价格：{price}点（美东 {us_md} 收盘）")
     lines.append(f"- 200日均线：{ma_val}点")
 
     if isinstance(dev, (int, float)):
@@ -676,8 +713,15 @@ def _build_nasdaq_section(result):
         lines.append("- PE/PB：暂无估值数据")
 
     lines.append(f"- 状态：{status}")
-    lines.append(f"- 建议：{advice}")
     lines.append("")
+
+    if isinstance(dev, (int, float)):
+        dca = calc_dca_amount(dev)
+        action = f"定投 {dca}元 + 梭哈" if dev < -10 else f"定投 {dca}元"
+        lines.append(f"**明日（{next_day['label']}）15:00 前：{action}**"
+                     f"（按 {next_day['md']} 美股收盘净值成交）")
+        lines.append("")
+
     lines.append("> 回撤：每年都会有15%~20%的回撤，重点关注")
     lines.append("> Allin：偏离度<-10% allin，持有2年最少赚+27.6%，持有4年最少+117%")
     lines.append(">")
@@ -695,6 +739,64 @@ def _build_nasdaq_section(result):
     lines.append(">")
     lines.append("> < -10% → 4000元/天 + 梭哈")
 
+    return "\n".join(lines)
+
+
+def _build_macd_section(result, next_day):
+    lines = []
+    lines.append("### 512480 ↔ 515450 MACD轮动")
+    lines.append("")
+    lines.append("> 策略：只看 512480 日线 标准MACD收盘信号。"
+                 "金叉 → 次日开盘512480；死叉 → 次日开盘换 515450。")
+    lines.append("")
+
+    if result is None:
+        lines.append("- 状态：数据获取失败")
+        return "\n".join(lines)
+
+    if result.get("holiday"):
+        lines.append(f"- 今日休市（日线最后一根为 {result.get('daily_last_date')}）")
+        lines.append("")
+        lines.append("**状态：休市，不判定信号**")
+        return "\n".join(lines)
+
+    signal = result.get("signal")
+    if signal:
+        lines.append(f"## 🔔 换仓信号：{signal}")
+        lines.append("")
+
+    md = str(result["analysis_date"])[5:]
+    hp, ht = result["hist_prev"], result["hist_today"]
+    if signal == "金叉":
+        conclude = "由负转正，金叉"
+    elif signal == "死叉":
+        conclude = "由正转负，死叉"
+    else:
+        conclude = "仍为负，无交叉" if ht < 0 else "仍为正，无交叉"
+
+    lines.append(f"- 512480 收盘：{result['close_512']:.3f}元（{md}）")
+    lines.append(f"- MACD柱：昨 {hp:+.4f} → 今 {ht:+.4f}（{conclude}）")
+    if result.get("holding"):
+        lines.append(f"- **当前持仓：{result['holding_name']}，买入{result['buy_date']}，"
+                     f"持有{result['hold_days']}天，收益{result['return_pct']:+.1f}%**")
+    lines.append("")
+
+    if signal == "金叉":
+        lines.append(f"**明日（{next_day['label']}）9:15 前：515450 挂跌停价卖、"
+                     f"512480 挂涨停价买，开盘一次性满仓换入 512480**")
+        lines.append("")
+        lines.append("> 一字涨停买不进 → 空等，下个交易日重新看")
+    elif signal == "死叉":
+        lines.append(f"**明日（{next_day['label']}）9:15 前：512480 挂跌停价卖，"
+                     f"同一开盘时点用卖出资金全部买入 515450**")
+        lines.append("")
+        lines.append("> 515450 买不进 → 拿现金等一天")
+    else:
+        hold = result.get("holding")
+        if hold:
+            lines.append(f"**明日（{next_day['label']}）：无操作，继续满仓持有 {hold}**")
+        else:
+            lines.append(f"**明日（{next_day['label']}）：无操作**")
     return "\n".join(lines)
 
 
@@ -739,12 +841,12 @@ def send_pushdeer(full_text, logger):
 # 状态文件写入
 # ============================================================
 
-def write_status_file(date_str, zz_success, nasdaq_success, push_success,
+def write_status_file(date_str, zz_success, nasdaq_success, macd_success, push_success,
                       errors, summary, logger):
     status = {
-        "任务名称": "中证红利偏离度策略提醒（000922 信号 / 515080 实盘 + 纳斯达克100指数）",
+        "任务名称": "定投偏离度每日策略提醒（000922 中证红利 + 纳斯达克100 + 512480/515450 MACD轮动）",
         "执行日期": date_str,
-        "是否成功": zz_success and nasdaq_success and push_success,
+        "是否成功": zz_success and nasdaq_success and macd_success and push_success,
         "摘要信息": summary,
         "错误信息": errors if errors else None,
         "时间戳": datetime.now(BEIJING_TZ).isoformat(),
@@ -774,68 +876,62 @@ def has_successful_push_today(date_str, logger):
 
 
 def is_in_push_window(beijing_now, logger):
-    """推送时间窗校验：仅北京时间 14:00 之后允许推送。
+    """推送时间窗校验：仅北京时间 15:00 之后允许推送（A股收盘后口径）。
 
-    拦截 cron-job.org 上午 ~10:30 的旧调度任务，确保只有下午 14:40
-    的正确调度才会真正发出通知。
+    拦截 cron-job.org 上可能残留的上午/14:40 旧调度任务，确保只有收盘后
+    15:10 的正确调度才会真正发出通知。
     """
     if beijing_now.hour >= PUSH_WINDOW_START_HOUR:
         return True
     logger.warning(
         f"当前北京时间 {beijing_now.strftime('%H:%M')} 早于 "
-        f"{PUSH_WINDOW_START_HOUR:02d}:00，属于非推送时段（拦截上午旧任务），跳过推送"
+        f"{PUSH_WINDOW_START_HOUR:02d}:00，属于非推送时段（拦截收盘前旧任务），跳过推送"
     )
     return False
 
 
 def run_zz_strategy(pos, beijing_now, logger, errors):
-    """执行中证红利策略：取数 → 复核昨日信号 → 判定今日信号 → 落库。
+    """收盘后口径：取日线 → 当日收盘偏离度 → 判信号 → 落库。
 
-    返回 (成功标志, 日线df, 指标dict, 今日信号, 复核文本, 515080实时行情)
+    返回 (成功标志, 日线df, 指标dict, 今日信号)
     """
-    today_str = beijing_now.strftime("%Y-%m-%d")
+    today = beijing_now.date()
+    today_str = today.strftime("%Y-%m-%d")
 
     df_zz, err = fetch_with_retry(fetch_zz_daily, ZZ_INDEX_CODE, ZZ_INDEX_NAME, logger)
     if df_zz is None:
         errors.append(f"{ZZ_INDEX_NAME}: {err}")
-        return False, None, None, None, None, None
+        return False, None, None, None
 
-    quote = fetch_tx_quote(ZZ_INDEX_CODE, logger)
-    etf_quote = None
-    try:
-        etf_quote = fetch_tx_quote(ZZ_ETF_CODE, logger)
-    except Exception as e:
-        logger.warning(f"{ZZ_ETF_NAME} 实时行情获取失败（不影响信号判定）: {e}")
-
-    # 行情日期必须是今天，否则视为休市（避免用陈旧实时价误判信号）
-    if quote["day"] != beijing_now.strftime("%Y%m%d"):
-        logger.warning(f"腾讯行情日期 {quote['day']} != 今天 {beijing_now.strftime('%Y%m%d')}，"
-                       f"判定休市，不判定信号、不改持仓状态")
-        stub = {"analysis_date": today_str, "holiday": True,
-                "daily_last_date": str(df_zz["date"].iloc[-1].date()), "quote_ts": quote["ts"]}
-        return True, df_zz, stub, None, None, etf_quote
+    last_date = pd.Timestamp(df_zz["date"].iloc[-1]).date()
+    if last_date != today:
+        logger.warning(f"日线最后一根 {last_date} != 今天 {today}，判定休市，不判定信号、不改持仓状态")
+        stub = {"analysis_date": today_str, "holiday": True, "daily_last_date": str(last_date)}
+        return True, df_zz, stub, None
 
     try:
-        zz_result = calc_zz_metrics(df_zz, quote, logger)
+        zz_result = calc_zz_metrics(df_zz, logger)
     except Exception as e:
         logger.error(f"{ZZ_INDEX_NAME} 指标计算失败: {e}")
         errors.append(f"{ZZ_INDEX_NAME}: {e}")
-        return False, df_zz, None, None, None, etf_quote
+        return False, df_zz, None, None
 
-    # 1) 先复核上一次的信号（用信号日的真实收盘偏离度判定真伪）
-    review_text, _ = review_pending_signal(pos, df_zz, logger)
-
-    # 2) 再判定今天的信号
+    # 收盘确认信号：空仓且 dev ≤ -7% → 买入；持仓且 dev ≥ 0% → 卖出
     signal = judge_zz_signal(zz_result["deviation"], pos)
-    if signal:
-        pos["待确认"] = True
-        pos["信号类型"] = signal
-        pos["信号日"] = today_str
-        pos["信号日盘中偏离度"] = zz_result["deviation"]
+    if signal == "买入":
+        pos["状态"] = "持仓"
+        pos["买入日"] = zz_result["analysis_date"]
+        pos["买入价"] = zz_result["current_price"]
+        pos["买入偏离度"] = zz_result["deviation"]
+    elif signal == "卖出":
+        pos["状态"] = "空仓"
+        pos["买入日"] = None
+        pos["买入价"] = None
+        pos["买入偏离度"] = None
 
-    # 3) 落库（持仓状态是策略的唯一真相，先写库再推送，避免状态与推送脱节）
+    # 落库（持仓状态是策略的唯一真相，先写库再推送，避免状态与推送脱节）
     write_position(pos, logger)
-    return True, df_zz, zz_result, signal, review_text, etf_quote
+    return True, df_zz, zz_result, signal
 
 
 # ============================================================
@@ -851,34 +947,33 @@ def main():
     logger.info(f"合并定投提醒脚本启动 - {date_str}")
     logger.info("=" * 50)
 
-    # --- 推送时间窗校验：仅 14:00 后（北京时间）推送，拦截上午旧任务 ---
+    # --- 推送时间窗校验：仅 15:00 后（北京时间，A股收盘后）推送 ---
     if not is_in_push_window(beijing_now, logger):
         logger.info("=" * 50)
-        logger.info(f"脚本执行完成 - 非推送时段（北京时间 {beijing_now.strftime('%H:%M')} 早于 14:00），跳过推送")
+        logger.info(f"脚本执行完成 - 非推送时段（北京时间 {beijing_now.strftime('%H:%M')} 早于 15:00），跳过推送")
         logger.info("=" * 50)
         return 0
 
     errors = []
     zz_result = None
     nasdaq_result = None
+    macd_result = None
     signal = None
-    review_text = None
     zz_success = False
     nasdaq_success = False
+    macd_success = False
     push_success = False
     skip_reason = None
+    next_day = next_trading_day(beijing_now)
 
     try:
-        # --- 中证红利策略：读持仓 → 取数 → 复核昨日信号 → 判定今日信号 ---
+        # --- 中证红利策略：读持仓 → 取日线收盘 → 判信号 → 落库 ---
         logger.info("--- 中证红利策略（000922 信号 / 515080 实盘）---")
         pos = read_position(logger)
         try:
-            zz_success, _, zz_result, signal, review_text, _ = \
-                run_zz_strategy(pos, beijing_now, logger, errors)
+            zz_success, _, zz_result, signal = run_zz_strategy(pos, beijing_now, logger, errors)
             if signal:
                 logger.info(f"今日信号: {signal}")
-            elif review_text:
-                logger.info(f"信号复核: {review_text}")
             else:
                 logger.info(f"今日无信号（状态={pos['状态']}）")
         except Exception as e:
@@ -908,13 +1003,23 @@ def main():
             logger.error(f"{NASDAQ_NAME} 数据获取失败: {err}")
             errors.append(f"{NASDAQ_NAME}: {err}")
 
+        # --- 512480 / 515450 MACD 轮动 ---
+        logger.info("--- 512480 / 515450 MACD 轮动 ---")
+        try:
+            macd_success, macd_result = run_macd_strategy(beijing_now, logger, errors)
+            if macd_result and macd_result.get("signal"):
+                logger.info(f"MACD 信号: {macd_result['signal']}")
+        except Exception as e:
+            logger.error(f"MACD 轮动策略执行失败: {e}", exc_info=True)
+            errors.append(f"MACD轮动: {e}")
+
         # --- 构建消息 ---
-        message = build_message(zz_result, nasdaq_result, pos, signal, review_text, logger)
+        message = build_message(zz_result, nasdaq_result, macd_result, pos, signal, next_day, logger)
         logger.info("推送消息已构建")
         logger.debug(f"消息内容:\n{message}")
 
         # --- 写入日志备用渠道 ---
-        _write_log_backup(zz_result, nasdaq_result, pos, logger)
+        _write_log_backup(zz_result, nasdaq_result, macd_result, pos, logger)
 
         # --- 幂等保护：当日已成功推送过则跳过（防止多个调度源重复推送） ---
         # 说明：数据源返回最近收盘日数据，盘中无当日K线，
@@ -945,7 +1050,7 @@ def main():
             return 0
         # 跳过推送（当日已推送过 或 DRY_RUN）：记录状态文件，优雅退出不算失败
         try:
-            write_status_file(date_str, zz_success, nasdaq_success,
+            write_status_file(date_str, zz_success, nasdaq_success, macd_success,
                               push_success, errors, f"跳过推送: {skip_reason}", logger)
         except Exception as e:
             logger.error(f"状态文件写入失败: {e}")
@@ -958,25 +1063,26 @@ def main():
     summary_parts = []
     summary_parts.append(f"中证红利: {'成功' if zz_success else '失败'}")
     summary_parts.append(f"纳斯达克: {'成功' if nasdaq_success else '失败'}")
+    summary_parts.append(f"MACD轮动: {'成功' if macd_success else '失败'}")
     summary_parts.append(f"推送: {'成功' if push_success else '失败'}")
     summary = " | ".join(summary_parts)
 
     try:
-        write_status_file(date_str, zz_success, nasdaq_success,
-                         push_success, errors, summary, logger)
+        write_status_file(date_str, zz_success, nasdaq_success, macd_success,
+                          push_success, errors, summary, logger)
     except Exception as e:
         logger.error(f"状态文件写入失败: {e}")
 
     logger.info("=" * 50)
-    final_status = "成功" if (zz_success and nasdaq_success and push_success) else "部分失败"
+    final_status = "成功" if (zz_success and nasdaq_success and macd_success and push_success) else "部分失败"
     logger.info(f"脚本执行完成 - {final_status}")
     logger.info(f"摘要: {summary}")
     logger.info("=" * 50)
 
-    return 0 if (zz_success and nasdaq_success and push_success) else 1
+    return 0 if (zz_success and nasdaq_success and macd_success and push_success) else 1
 
 
-def _write_log_backup(zz_result, nasdaq_result, pos, logger):
+def _write_log_backup(zz_result, nasdaq_result, macd_result, pos, logger):
     try:
         log_file = os.path.join(LOGS_DIR, "combined_notifications.log")
         with open(log_file, "a", encoding="utf-8") as f:
@@ -991,10 +1097,9 @@ def _write_log_backup(zz_result, nasdaq_result, pos, logger):
                     f.write(f"[中证红利] 今日休市，最后一根={_safe_get(zz_result, 'daily_last_date')}\n")
                 else:
                     f.write(f"[中证红利] 日期={_safe_get(zz_result, 'analysis_date')}, ")
-                    f.write(f"现价={_safe_get(zz_result, 'current_price')}{ZZ_PRICE_UNIT}, ")
+                    f.write(f"收盘={_safe_get(zz_result, 'current_price')}{ZZ_PRICE_UNIT}, ")
                     f.write(f"MA250={_safe_get(zz_result, 'ma_value')}{ZZ_PRICE_UNIT}, ")
                     f.write(f"偏离度={_safe_get(zz_result, 'deviation')}%, ")
-                    f.write(f"腾讯时间={_safe_get(zz_result, 'quote_ts')}, ")
                     f.write(f"日线最后一根={_safe_get(zz_result, 'daily_last_date')}\n")
             else:
                 f.write("[中证红利] 数据获取失败\n")
@@ -1015,6 +1120,21 @@ def _write_log_backup(zz_result, nasdaq_result, pos, logger):
                 f.write(f"建议={_safe_get(nasdaq_result, 'advice')}\n")
             else:
                 f.write("[纳斯达克100] 数据获取失败\n")
+
+            if macd_result:
+                if macd_result.get("holiday"):
+                    f.write(f"[MACD轮动] 今日休市，最后一根={_safe_get(macd_result, 'daily_last_date')}\n")
+                else:
+                    f.write(f"[MACD轮动] 日期={_safe_get(macd_result, 'analysis_date')}, ")
+                    f.write(f"512480收盘={_safe_get(macd_result, 'close_512')}, ")
+                    f.write(f"柱={_safe_get(macd_result, 'hist_prev')}→{_safe_get(macd_result, 'hist_today')}, ")
+                    f.write(f"信号={_safe_get(macd_result, 'signal', None)}, ")
+                    f.write(f"持仓={_safe_get(macd_result, 'holding', None)}, ")
+                    f.write(f"买入={_safe_get(macd_result, 'buy_date', None)}, ")
+                    f.write(f"持有={_safe_get(macd_result, 'hold_days', None)}天, ")
+                    f.write(f"收益={_safe_get(macd_result, 'return_pct', None)}%\n")
+            else:
+                f.write("[MACD轮动] 数据获取失败\n")
 
             f.write("\n")
         logger.info("日志备用渠道已记录")
