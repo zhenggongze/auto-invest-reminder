@@ -56,6 +56,8 @@ MACD_ETF_515_NAME = "515450 红利低波50ETF"
 MACD_FAST = 12
 MACD_SLOW = 26
 MACD_SIGNAL = 9
+# 「临近交叉」提示阈值：柱按当前缩小速度外推，eta ≤ 2 个交易日算临近（仅显示提醒，不改信号触发）
+MACD_NEAR_CROSS_DAYS = 2.0
 
 # --- 持仓状态存放：GitHub Repository Variable（仓库公开，状态不入库）---
 GH_REPO = os.environ.get("GITHUB_REPOSITORY", "zhenggongze/auto-invest-reminder")
@@ -493,6 +495,27 @@ def calc_macd_hist(close):
     return 2 * (dif - dea)
 
 
+def classify_hist_state(hist_prev, hist_today):
+    """同号日的 MACD 柱状态文案（仅显示层提醒，策略触发仍以收盘翻号为准）。
+
+    三态：动能加大（趋势延续）/ 动能缩小（暂未临近）/ 临近交叉（按当前缩小速度
+    外推 eta ≤ MACD_NEAR_CROSS_DAYS 个交易日内归零）。
+    """
+    if hist_today > 0:
+        side, cross = "多头", "死叉"
+    else:
+        side, cross = "空头", "金叉"
+    if abs(hist_today) >= abs(hist_prev):
+        return f"{side}动能加大，趋势延续"
+    diff = abs(hist_prev) - abs(hist_today)
+    if diff <= 0:
+        return f"{side}动能持平，趋势延续"
+    eta = abs(hist_today) / diff
+    if eta <= MACD_NEAR_CROSS_DAYS:
+        return f"{side}动能快速衰减，约{max(1, round(eta))}个交易日内可能{cross}，重点关注"
+    return f"{side}动能缩小，暂未临近交叉"
+
+
 def eval_macd_strategy(df512, df515, today, logger):
     """按 512480 前复权日线 MACD 柱翻号判断信号，并推导当前应持标的与盈亏。
 
@@ -528,15 +551,18 @@ def eval_macd_strategy(df512, df515, today, logger):
         ref_idx = cross_idx[-1] if cross_idx else None
 
     hist_prev = round(float(m.loc[idx_last - 1, "hist"]), 4) if n > 1 else 0.0
+    hist_today = round(float(last["hist"]), 4)
     result = {
         "holiday": False,
         "analysis_date": str(last_date),
         "close_512": round(float(last["close"]), 3),
         "hist_prev": hist_prev,
-        "hist_today": round(float(last["hist"]), 4),
+        "hist_today": hist_today,
         "signal": signal,
         "holding": None,
     }
+    if not signal:
+        result["hist_state"] = classify_hist_state(hist_prev, hist_today)
     if ref_idx is not None and ref_idx + 1 <= idx_last:
         held_512 = bool(m.loc[ref_idx, "golden"])
         exec_idx = ref_idx + 1
@@ -821,7 +847,7 @@ def _build_macd_section(result, next_day):
     elif signal == "死叉":
         conclude = "由正转负，死叉"
     else:
-        conclude = "仍为负，无交叉" if ht < 0 else "仍为正，无交叉"
+        conclude = result.get("hist_state", "无交叉")
 
     lines.append(f"- 512480 收盘：{result['close_512']:.3f}元（{md}）")
     lines.append(f"- MACD柱：昨 {hp:+.4f} → 今 {ht:+.4f}（{conclude}）")
