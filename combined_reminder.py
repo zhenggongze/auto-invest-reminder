@@ -51,8 +51,10 @@ TX_QUOTE_BASE = "http://qt.gtimg.cn/q="
 # --- 512480 / 515450 MACD 轮动策略（只看 512480 日线标准 MACD 收盘信号）---
 MACD_ETF_512_CODE = "sh512480"
 MACD_ETF_512_NAME = "512480 半导体ETF"
+MACD_512_SHORT = "半导体"
 MACD_ETF_515_CODE = "sh515450"
 MACD_ETF_515_NAME = "515450 红利低波50ETF"
+MACD_515_SHORT = "红利"
 MACD_FAST = 12
 MACD_SLOW = 26
 MACD_SIGNAL = 9
@@ -819,10 +821,10 @@ def _build_nasdaq_section(result, next_day):
 
 def _build_macd_section(result, next_day):
     lines = []
-    lines.append("### 512480 ↔ 515450 MACD轮动")
+    lines.append("### 512480半导体→515450 MACD轮动")
     lines.append("")
-    lines.append("> 策略：只看 512480 日线 标准MACD收盘信号。"
-                 "金叉 → 次日开盘512480；死叉 → 次日开盘换 515450。")
+    lines.append("> 策略：只看半导体日线标准MACD收盘信号。"
+                 "金叉 → 次日开盘半导体；死叉 → 次日开盘换红利。")
     lines.append("")
 
     if result is None:
@@ -849,27 +851,29 @@ def _build_macd_section(result, next_day):
     else:
         conclude = result.get("hist_state", "无交叉")
 
-    lines.append(f"- 512480 收盘：{result['close_512']:.3f}元（{md}）")
+    lines.append(f"- 半导体收盘：{result['close_512']:.3f}元（{md}）")
     lines.append(f"- MACD柱：昨 {hp:+.4f} → 今 {ht:+.4f}（{conclude}）")
     if result.get("holding"):
-        lines.append(f"- **当前持仓：{result['holding_name']}，买入{result['buy_date']}，"
+        short = MACD_512_SHORT if result["holding"] == "512480" else MACD_515_SHORT
+        lines.append(f"- **当前持仓：{short}，买入{result['buy_date']}，"
                      f"持有{result['hold_days']}天，收益{result['return_pct']:+.1f}%**")
     lines.append("")
 
     if signal == "金叉":
-        lines.append(f"**明日（{next_day['label']}）9:15 前：515450 挂跌停价卖、"
-                     f"512480 挂涨停价买，开盘一次性满仓换入 512480**")
+        lines.append(f"**明日（{next_day['label']}）9:15 前：红利挂跌停价卖、"
+                     f"半导体挂涨停价买，开盘一次性满仓换入半导体**")
         lines.append("")
-        lines.append("> 一字涨停买不进 → 空等，下个交易日重新看")
+        lines.append("> 红利一字涨停买不进 → 空等，下个交易日重新看")
     elif signal == "死叉":
-        lines.append(f"**明日（{next_day['label']}）9:15 前：512480 挂跌停价卖，"
-                     f"同一开盘时点用卖出资金全部买入 515450**")
+        lines.append(f"**明日（{next_day['label']}）9:15 前：半导体挂跌停价卖，"
+                     f"同一开盘时点用卖出资金全部买入红利**")
         lines.append("")
-        lines.append("> 515450 买不进 → 拿现金等一天")
+        lines.append("> 红利买不进 → 拿现金等一天")
     else:
         hold = result.get("holding")
         if hold:
-            lines.append(f"**明日（{next_day['label']}）：无操作，继续满仓持有 {hold}**")
+            short = MACD_512_SHORT if hold == "512480" else MACD_515_SHORT
+            lines.append(f"**明日（{next_day['label']}）：无操作，继续满仓持有{short}**")
         else:
             lines.append(f"**明日（{next_day['label']}）：无操作**")
     return "\n".join(lines)
