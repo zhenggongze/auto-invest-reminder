@@ -45,6 +45,8 @@ ZZ_ETF_PRICE_UNIT = "元"
 # 腾讯行情请求头（000922 / 512480 / 515450 前复权日线均用腾讯接口，经 akshare index_zh_daily_tx 封装）
 TX_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
               "Referer": "https://gu.qq.com/"}
+# 腾讯实时行情（收盘后兜底：日线K线入库前，用它补当日收盘价）
+TX_QUOTE_BASE = "http://qt.gtimg.cn/q="
 
 # --- 512480 / 515450 MACD 轮动策略（只看 512480 日线标准 MACD 收盘信号）---
 MACD_ETF_512_CODE = "sh512480"
@@ -162,6 +164,32 @@ def fetch_tx_kline_qfq(symbol):
     return df.sort_values("date").reset_index(drop=True)
 
 
+def fetch_tx_quote(code, logger=None):
+    """腾讯实时行情（收盘后 15:00 起即为当日收盘价，当日K线入库前先用它补数）。
+
+    2026-12-28 实测：日线K线接口收盘后约 15~30 分钟才补当日K线，
+    而本接口 15:13 即返回当日收盘价，用于日线滞后时的当日数据兜底。
+    """
+    resp = requests.get(TX_QUOTE_BASE + code, timeout=REQUEST_TIMEOUT, headers=TX_HEADERS)
+    resp.encoding = "gbk"
+    txt = resp.text.strip()
+    if "=" not in txt:
+        raise ValueError(f"腾讯行情格式异常: {txt[:80]}")
+    fields = txt.split("=", 1)[1].strip('";').split("~")
+    if len(fields) < 35:
+        raise ValueError(f"腾讯行情字段不足({len(fields)})，代码可能无效: {code}")
+    quote = {
+        "name": fields[1],
+        "price": float(fields[3]),
+        "prev_close": float(fields[4]) if fields[4] else 0.0,
+        "ts": fields[30],              # 形如 20261228151331
+        "day": fields[30][:8],         # YYYYMMDD
+    }
+    if logger:
+        logger.debug(f"腾讯行情 {code}: {quote}")
+    return quote
+
+
 def fetch_nasdaq_data(code):
     import akshare as ak
     # akshare 1.20.45 更名 index_us_stock_sina -> index_us_daily_sina，新旧版本兼容取用
@@ -219,37 +247,32 @@ def calc_metrics(df, ma_days, price_unit, is_index, logger):
     return result
 
 
-def calc_zz_metrics(df_daily, logger):
-    """中证红利偏离度（收盘后口径）：用当日收盘日线计算。
+def calc_zz_metrics(closes, analysis_date, logger):
+    """中证红利偏离度（收盘后口径）。
 
     MA250 = 最近 250 个交易日收盘价（含当日收盘）的算术平均。
-    收盘后日线已包含当日 K 线，信号收盘即确认，不再用盘中实时价估算。
+    closes 允许是「日线历史 + 当日实时行情补的收盘价」拼接序列（日线入库滞后时的兜底）。
     """
-    if df_daily is None or df_daily.empty:
-        raise ValueError("中证红利日线数据为空")
-
-    closes = df_daily["close"].astype(float).tolist()
-    if len(closes) < ZZ_MA_DAYS:
-        raise ValueError(f"历史数据不足：仅 {len(closes)} 根，需要 {ZZ_MA_DAYS} 根")
+    if not closes or len(closes) < ZZ_MA_DAYS:
+        raise ValueError(f"历史数据不足：仅 {len(closes or [])} 根，需要 {ZZ_MA_DAYS} 根")
 
     window = closes[-ZZ_MA_DAYS:]
     ma_value = float(np.mean(window))
     current_price = float(closes[-1])
     deviation = (current_price - ma_value) / ma_value * 100
-    last_date = str(pd.Timestamp(df_daily["date"].iloc[-1]).date())
 
     result = {
-        "analysis_date": last_date,
+        "analysis_date": str(analysis_date),
         "current_price": round(current_price, 2),
         "ma_days": ZZ_MA_DAYS,
         "ma_value": round(ma_value, 2),
         "deviation": round(deviation, 2),
         "price_unit": ZZ_PRICE_UNIT,
-        "daily_last_date": last_date,
+        "daily_last_date": str(analysis_date),
     }
     logger.info(
         f"中证红利指标: 收盘价={current_price:.2f} 偏离度={deviation:+.2f}% "
-        f"| MA250={ma_value:.2f} | 日线最后一根={last_date}"
+        f"| MA250={ma_value:.2f} | 数据日期={analysis_date}"
     )
     return result
 
@@ -530,17 +553,43 @@ def eval_macd_strategy(df512, df515, today, logger):
 
 
 def run_macd_strategy(beijing_now, logger, errors):
-    """取 512480 / 515450 前复权日线 → 计算 MACD 信号。返回 (成功标志, 结果dict)。"""
+    """取 512480 / 515450 前复权日线 → 计算 MACD 信号。返回 (成功标志, 结果dict)。
+
+    日线K线接口收盘后约 15~30 分钟才补当日K线（2026-12-28 实测），
+    缺当日时用实时行情收盘价补一根（open/close 同价），两者都无今日数据才判休市。
+    """
+    today = beijing_now.date()
+
+    def _patch_today(df, code, name):
+        if pd.Timestamp(df["date"].iloc[-1]).date() >= today:
+            return df
+        try:
+            q = fetch_tx_quote(code, logger)
+        except Exception as e:
+            logger.warning(f"{name} 实时行情获取失败: {e}")
+            return df
+        if q["day"] != today.strftime("%Y%m%d"):
+            return df
+        patched = df.copy()
+        patched.loc[len(patched)] = {
+            "date": pd.Timestamp(today), "open": q["price"], "close": q["price"],
+            "high": q["price"], "low": q["price"], "volume": 0.0,
+        }
+        logger.info(f"{name} 日线未含今日，已用实时行情收盘价 {q['price']} 补一根")
+        return patched
+
     df512, err = fetch_with_retry(fetch_tx_kline_qfq, MACD_ETF_512_CODE, MACD_ETF_512_NAME, logger)
     if df512 is None:
         errors.append(f"{MACD_ETF_512_NAME}: {err}")
         return False, None
+    df512 = _patch_today(df512, MACD_ETF_512_CODE, MACD_ETF_512_NAME)
     df515, err = fetch_with_retry(fetch_tx_kline_qfq, MACD_ETF_515_CODE, MACD_ETF_515_NAME, logger)
     if df515 is None:
         errors.append(f"{MACD_ETF_515_NAME}: {err}")
         return False, None
+    df515 = _patch_today(df515, MACD_ETF_515_CODE, MACD_ETF_515_NAME)
     try:
-        return True, eval_macd_strategy(df512, df515, beijing_now.date(), logger)
+        return True, eval_macd_strategy(df512, df515, today, logger)
     except Exception as e:
         logger.error(f"MACD 轮动策略计算失败: {e}", exc_info=True)
         errors.append(f"MACD轮动: {e}")
@@ -893,6 +942,10 @@ def is_in_push_window(beijing_now, logger):
 def run_zz_strategy(pos, beijing_now, logger, errors):
     """收盘后口径：取日线 → 当日收盘偏离度 → 判信号 → 落库。
 
+    日线K线接口收盘后约 15~30 分钟才补当日K线（2026-12-28 实测），
+    若日线缺当日且实时行情已是当日，则用实时收盘价补齐再判信号；
+    两者都没有今日数据才判定休市。
+
     返回 (成功标志, 日线df, 指标dict, 今日信号)
     """
     today = beijing_now.date()
@@ -904,13 +957,26 @@ def run_zz_strategy(pos, beijing_now, logger, errors):
         return False, None, None, None
 
     last_date = pd.Timestamp(df_zz["date"].iloc[-1]).date()
-    if last_date != today:
-        logger.warning(f"日线最后一根 {last_date} != 今天 {today}，判定休市，不判定信号、不改持仓状态")
-        stub = {"analysis_date": today_str, "holiday": True, "daily_last_date": str(last_date)}
-        return True, df_zz, stub, None
+    closes = df_zz["close"].astype(float).tolist()
+    eff_date = last_date
+
+    if last_date < today:
+        quote = None
+        try:
+            quote = fetch_tx_quote(ZZ_INDEX_CODE, logger)
+        except Exception as e:
+            logger.warning(f"{ZZ_INDEX_NAME} 实时行情获取失败: {e}")
+        if quote and quote["day"] == beijing_now.strftime("%Y%m%d"):
+            closes = closes + [quote["price"]]
+            eff_date = today
+            logger.info(f"日线未含今日({today})，已用实时行情收盘价 {quote['price']} 补齐")
+        else:
+            logger.warning(f"日线最后一根 {last_date} 且实时行情无今日数据，判定休市，不判定信号、不改持仓状态")
+            stub = {"analysis_date": today_str, "holiday": True, "daily_last_date": str(last_date)}
+            return True, df_zz, stub, None
 
     try:
-        zz_result = calc_zz_metrics(df_zz, logger)
+        zz_result = calc_zz_metrics(closes, eff_date, logger)
     except Exception as e:
         logger.error(f"{ZZ_INDEX_NAME} 指标计算失败: {e}")
         errors.append(f"{ZZ_INDEX_NAME}: {e}")
